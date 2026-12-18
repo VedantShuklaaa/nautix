@@ -5,7 +5,9 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+crossterm = "0.29"
 dotenvy = "0.15"
 fastembed = "8.0.0"
+ratatui = "0.30.2"
 rig-core = { version = "0.47.2", features = ["reqwest"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

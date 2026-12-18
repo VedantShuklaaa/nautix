@@ -2,11 +2,13 @@ use rig_core::DynModel;
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, Message};
 use rig_core::operation::Completion;
+use rig_core::providers::registry::ConnectOptions;
 
 use crate::index::build_index::Chunk;
 use crate::index::search::Hit;
 
 pub const DEFAULT_PROVIDER: &str = "deepseek";
+pub const PROVIDERS: [&str; 3] = ["deepseek", "anthropic", "openai"];
 pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 pub const ANTHROPIC_MODEL: &str = "anthropic/claude-opus-5-5";
 pub const OPENAI_MODEL: &str = "openai/gpt-6.2-sol-pro";
@@ -16,20 +18,31 @@ Answer the user's question using only the provided context.
 Cite sources by their [number] tags.
 If the context does not contain enough information, say so instead of guessing.";
 
+#[derive(Clone)]
 pub struct LlmRouter {
     model: DynModel<Completion>,
 }
 
-/// Maps a provider name to its rig catalog model reference.
-pub fn model_ref_for(provider: &str) -> anyhow::Result<&'static str> {
+/// Normalizes a provider name to its canonical spelling.
+pub fn canonical_provider(provider: &str) -> anyhow::Result<&'static str> {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "deepseek" => Ok(DEEPSEEK_MODEL),
-        "anthropic" | "claude" => Ok(ANTHROPIC_MODEL),
-        "openai" => Ok(OPENAI_MODEL),
+        "deepseek" => Ok("deepseek"),
+        "anthropic" | "claude" => Ok("anthropic"),
+        "openai" => Ok("openai"),
         other => anyhow::bail!(
             "unknown LLM_PROVIDER `{other}`; expected deepseek, anthropic, or openai"
         ),
     }
+}
+
+/// Maps a provider name to its rig catalog model reference.
+pub fn model_ref_for(provider: &str) -> anyhow::Result<&'static str> {
+    Ok(match canonical_provider(provider)? {
+        "deepseek" => DEEPSEEK_MODEL,
+        "anthropic" => ANTHROPIC_MODEL,
+        "openai" => OPENAI_MODEL,
+        _ => unreachable!("canonical_provider only returns known providers"),
+    })
 }
 
 impl LlmRouter {
@@ -44,6 +57,15 @@ impl LlmRouter {
 
         Ok(Self {
             model: Catalog::builtin().connect(model_ref)?,
+        })
+    }
+
+    /// Builds the router from an explicit provider and API key.
+    pub fn from_config(provider: &str, api_key: &str) -> anyhow::Result<Self> {
+        let model_ref = model_ref_for(provider)?;
+        let options = ConnectOptions::new().api_key(api_key);
+        Ok(Self {
+            model: Catalog::builtin().connect_with(model_ref, options)?,
         })
     }
 
