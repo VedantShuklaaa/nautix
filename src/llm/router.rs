@@ -9,7 +9,7 @@ use crate::index::search::Hit;
 
 pub const DEFAULT_PROVIDER: &str = "deepseek";
 pub const PROVIDERS: [&str; 3] = ["deepseek", "anthropic", "openai"];
-pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-v4.1-flash";
+pub const DEEPSEEK_MODEL: &str = "deepseek/deepseek-flash";
 pub const ANTHROPIC_MODEL: &str = "anthropic/claude-opus-5-5";
 pub const OPENAI_MODEL: &str = "openai/gpt-6.2-sol-pro";
 
