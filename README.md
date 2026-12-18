@@ -4,6 +4,9 @@ Nautix is a local, terminal-based Retrieval-Augmented Generation (RAG) system wr
 
 It is built according to the pipeline described in the research paper **“Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks”** (Lewis et al., 2021; [arXiv:2005.11401](https://arxiv.org/abs/2005.11401)), with pragmatic simplifications noted below.
 
+### Main menu
+![Nautix Menu](assets/main.png)
+
 ## How it maps to the paper
 
 | Paper stage | Nautix implementation |
