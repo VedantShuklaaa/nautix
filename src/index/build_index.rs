@@ -163,14 +163,140 @@ mod tests {
             body: "lorem ipsum dolor sit amet ".repeat(1200),
         };
         let mut progress = Vec::new();
-        let chunks =
-            build_index_from_documents_with_progress(&mut enc, &[doc], |done, total| {
-                progress.push((done, total));
-            })
-            .unwrap();
+        let chunks = build_index_from_documents_with_progress(&mut enc, &[doc], |done, total| {
+            progress.push((done, total));
+        })
+        .unwrap();
 
         assert!(chunks.len() > EMBED_BATCH_SIZE, "need >1 batch");
         assert!(progress.len() >= 2);
-        assert_eq!(progress.last().copied(), Some((progress[0].1, progress[0].1)));
+        assert_eq!(
+            progress.last().copied(),
+            Some((progress[0].1, progress[0].1))
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::encoder::model::test_support::shared;
+    use crate::encoder::query_encoder::QueryEncoder;
+    use crate::index::search::top_k;
+    use std::time::Instant;
+
+    const WORDS: [&str; 24] = [
+        "rust",
+        "ownership",
+        "borrow",
+        "lifetime",
+        "vector",
+        "embedding",
+        "retrieval",
+        "latency",
+        "index",
+        "cache",
+        "thread",
+        "async",
+        "memory",
+        "tensor",
+        "query",
+        "chunk",
+        "model",
+        "network",
+        "stream",
+        "packet",
+        "kernel",
+        "compiler",
+        "heap",
+        "score",
+    ];
+
+    fn synth_docs(n_docs: usize, paras: usize) -> Vec<Document> {
+        let mut s: u64 = 7;
+        let mut next = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        (0..n_docs)
+            .map(|d| {
+                let body = (0..paras)
+                    .map(|_| {
+                        (0..130)
+                            .map(|_| WORDS[next() % WORDS.len()])
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Document {
+                    title: Some(format!("Doc {d}")),
+                    body,
+                }
+            })
+            .collect()
+    }
+
+    fn pct(v: &[u128], p: usize) -> f64 {
+        v[(v.len() * p / 100).min(v.len() - 1)] as f64 / 1000.0
+    }
+
+    /// cargo test --release bench_pipeline -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_pipeline() {
+        let mut enc = shared().lock().unwrap();
+        let qe = QueryEncoder::new();
+
+        // load model + warm up before timing anything
+        for _ in 0..5 {
+            qe.encode(&mut enc, "warmup query about rust ownership")
+                .unwrap();
+        }
+
+        // ---- index build ----
+        let docs = synth_docs(20, 40);
+        let t = Instant::now();
+        let index = build_index_from_documents(&mut enc, &docs).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        println!(
+            "build: {} chunks in {:.2} s = {:.1} chunks/s",
+            index.len(),
+            secs,
+            index.len() as f64 / secs
+        );
+
+        // ---- query embed ----
+        let q = "how does rust ownership and borrowing affect retrieval latency";
+        let mut embed_ns = Vec::new();
+        for _ in 0..50 {
+            let t = Instant::now();
+            std::hint::black_box(qe.encode(&mut enc, q).unwrap());
+            embed_ns.push(t.elapsed().as_nanos());
+        }
+        embed_ns.sort_unstable();
+        println!(
+            "embed query: p50={:.2} ms  p99={:.2} ms",
+            pct(&embed_ns, 50) / 1000.0,
+            pct(&embed_ns, 99) / 1000.0
+        );
+
+        // ---- end to end retrieval (embed + top-4), excludes LLM ----
+        let mut e2e_ns = Vec::new();
+        for _ in 0..50 {
+            let t = Instant::now();
+            let v = qe.encode(&mut enc, q).unwrap();
+            std::hint::black_box(top_k(&v, &index, 4));
+            e2e_ns.push(t.elapsed().as_nanos());
+        }
+        e2e_ns.sort_unstable();
+        println!(
+            "retrieval e2e ({} chunks): p50={:.2} ms  p99={:.2} ms",
+            index.len(),
+            pct(&e2e_ns, 50) / 1000.0,
+            pct(&e2e_ns, 99) / 1000.0
+        );
     }
 }
