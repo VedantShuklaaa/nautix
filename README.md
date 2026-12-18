@@ -5,6 +5,7 @@ Nautix is a local, terminal-based Retrieval-Augmented Generation (RAG) system wr
 It is built according to the pipeline described in the research paper **“Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks”** (Lewis et al., 2021; [arXiv:2005.11401](https://arxiv.org/abs/2005.11401)), with pragmatic simplifications noted below.
 
 ### Main menu
+
 ![Nautix Menu](assets/main.png)
 
 ## How it maps to the paper
@@ -21,19 +22,19 @@ It is built according to the pipeline described in the research paper **“Retri
 
 ## Features
 
-- Interactive terminal UI built with `ratatui` and `crossterm`.
-- Loads and indexes `knowledge.md` on startup with progress bars.
-- **Ask questions** against your indexed knowledge (top-k = 4).
-- **Update knowledge** without restarting: re-reads and re-indexes `knowledge.md` with live progress.
-- **Add / switch model**: choose DeepSeek (default), Anthropic, or OpenAI, and save the API key to `.env` from the UI.
-- API keys stay in `.env` (gitignored, `chmod 600` on Unix) and are masked in the TUI.
-- Loading bars for reading, parsing/chunking, and embedding; spinners for model loading and generation.
+* Interactive terminal UI built with `ratatui` and `crossterm`.
+* Loads and indexes `knowledge.md` on startup with progress bars.
+* **Ask questions** against your indexed knowledge (top-k = 4).
+* **Update knowledge** without restarting: re-reads and re-indexes `knowledge.md` with live progress.
+* **Add / switch model**: choose DeepSeek (default), Anthropic, or OpenAI, and save the API key to `.env` from the UI.
+* API keys stay in `.env` (gitignored, `chmod 600` on Unix) and are masked in the TUI.
+* Loading bars for reading, parsing/chunking, and embedding; spinners for model loading and generation.
 
 ## Requirements
 
-- Rust (edition 2024)
-- Internet access on first run to download the `fastembed` model (cached in `.fastembed_cache`)
-- An API key for at least one supported provider
+* Rust (edition 2024)
+* Internet access on first run to download the `fastembed` model (cached in `.fastembed_cache`)
+* An API key for at least one supported provider
 
 ## Setup
 
@@ -124,10 +125,42 @@ cargo test
 
 Unit tests cover chunking, encoding, exact top-k search, `knowledge.md` parsing, progress-aware index building, `.env` reading/updating, provider routing, prompt construction, and TUI helper logic. No live LLM API calls are made in tests.
 
+## Benchmarks
+
+Exact top-k (k = 4) search over random unit vectors, 384 dimensions.
+
+```
+cargo test --release bench_top_k -- --ignored --nocapture
+```
+
+| Chunks  | p50     | p99     | Before dot-product fix |
+| ------- | ------- | ------- | ---------------------- |
+| 1,000   | 23 µs   | 33 µs   | 122 µs                 |
+| 10,000  | 234 µs  | 308 µs  | 1.17 ms                |
+| 100,000 | 2.41 ms | 3.56 ms | 11.7 ms                |
+
+Measured on: Apple M5 Air, single thread, release build.
+
+`dot` accumulates into 8 independent lanes. Float addition isn't associative, so the compiler can't vectorize a single-accumulator sum on its own; independent lanes remove that dependency and give a ~5x speedup.
+
+Pipeline (synthetic corpus of 1,073 chunks, Apple M5, release build):
+
+```
+cargo test --release bench_pipeline -- --ignored --nocapture
+```
+
+| Stage                         | Result          |
+| ----------------------------- | --------------- |
+| Query embed (MiniLM)          | 3.56 ms p50     |
+| Retrieval e2e (embed + top-4) | 3.59 ms p50     |
+| Index build                   | 60 chunks/s     |
+
+Query embedding accounts for >99% of retrieval latency; the top-4 search itself is ~25 µs at this size.
+
 ## Limitations / future work
 
-- The index is rebuilt in memory each run; persisting embeddings to disk is a later optimization.
-- Brute-force search is fine for small corpora; HNSW or a vector database can replace it at scale.
-- The paper's softmax / marginalization / argmax steps are intentionally omitted.
-- Conversation history is displayed but not sent back to the model; each question is answered independently from retrieved context.
-- Only `knowledge.md` is indexed; per-document metadata and multi-file corpora are future extensions.
+* The index is rebuilt in memory each run; persisting embeddings to disk is a later optimization.
+* Brute-force search is fine for small corpora; HNSW or a vector database can replace it at scale.
+* The paper's softmax / marginalization / argmax steps are intentionally omitted.
+* Conversation history is displayed but not sent back to the model; each question is answered independently from retrieved context.
+* Only `knowledge.md` is indexed; per-document metadata and multi-file corpora are future extensions.

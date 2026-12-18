@@ -13,7 +13,20 @@ pub struct Hit {
 /// Panics if the dimensions differ (means a different model produced them).
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "vector dimension mismatch");
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let ca = a.chunks_exact(8);
+    let cb = b.chunks_exact(8);
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    let mut acc = [0f32; 8];
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
+    }
+    s
 }
 
 /// Heap entry. Higher score is "greater"; on ties the lower id is "greater",
@@ -175,5 +188,63 @@ mod tests {
         let got_ids: Vec<usize> = got.iter().map(|h| h.id).collect();
         let want_ids: Vec<usize> = expected.iter().take(10).map(|e| e.0).collect();
         assert_eq!(got_ids, want_ids);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    const DIM: usize = 384;
+    const K: usize = 4;
+
+    fn rand_unit(state: &mut u64) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..DIM)
+            .map(|_| {
+                *state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((*state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        v
+    }
+
+    /// cargo test --release bench_top_k -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_top_k() {
+        for &n in &[1_000usize, 10_000, 100_000] {
+            let mut state = 42u64;
+            let index: Vec<Chunk> = (0..n)
+                .map(|id| Chunk {
+                    id,
+                    text: String::new(),
+                    vector: rand_unit(&mut state),
+                })
+                .collect();
+            let query = rand_unit(&mut state);
+
+            for _ in 0..50 {
+                std::hint::black_box(top_k(&query, &index, K));
+            }
+
+            let runs = 1000;
+            let mut ns: Vec<u128> = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let t = Instant::now();
+                std::hint::black_box(top_k(&query, &index, K));
+                ns.push(t.elapsed().as_nanos());
+            }
+            ns.sort_unstable();
+            println!(
+                "n={n:>7}  p50={:>8.1} us  p99={:>8.1} us",
+                ns[runs / 2] as f64 / 1000.0,
+                ns[runs * 99 / 100] as f64 / 1000.0
+            );
+        }
     }
 }
