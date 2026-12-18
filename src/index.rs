@@ -1,4 +1,4 @@
-use crate::{encoder::doc_encoder::Encoder, utils::chunker};
+use crate::{encoder::model::Encoder, utils::chunker};
 
 pub struct Chunk {
     pub id: usize,
