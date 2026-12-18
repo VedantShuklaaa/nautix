@@ -1,137 +1,168 @@
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use crate::encoder::model::Encoder;
 
-pub struct Encoder {
-    model: TextEmbedding,
+pub const DEFAULT_MAX_DOC_CHARS: usize = 2000;
+
+/// Prepares document chunks and embeds them with the shared `Encoder`.
+pub struct DocEncoder {
+    max_chars: usize,
+    prefix: String,
 }
 
-impl Encoder {
-    pub fn new() -> anyhow::Result<Self> {
-        let model = TextEmbedding::try_new(
-            TextInitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(true),
-        )?;
-        Ok(Self { model })
+impl Default for DocEncoder {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    /// Step 0: many chunks -> many vectors (batched).
-    pub fn embed_docs(&mut self, chunks: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        if chunks.is_empty() {
-            return Ok(Vec::new());
+impl DocEncoder {
+    pub fn new() -> Self {
+        Self {
+            max_chars: DEFAULT_MAX_DOC_CHARS,
+            prefix: String::new(),
         }
-
-        let mut vecs = self.model.embed(chunks.to_vec(), Some(32))?;
-        vecs.iter_mut().for_each(|v| normalize(v));
-        Ok(vecs)
     }
 
-    /// Step 1: one query -> one vector. Same model as the docs.
-    pub fn embed_query(&mut self, query: &str) -> anyhow::Result<Vec<f32>> {
-        let mut v = self.model.embed(vec![query.to_string()], None)?.remove(0);
-        normalize(&mut v);
-        Ok(v)
+    pub fn with_max_chars(mut self, max_chars: usize) -> Self {
+        assert!(max_chars > 0);
+        self.max_chars = max_chars;
+        self
     }
-}
 
-/// Scale to unit length so dot product == cosine similarity.
-fn normalize(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        v.iter_mut().for_each(|x| *x /= norm);
+    /// For models that expect a prefix, e.g. "passage: " for e5.
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        self.prefix = prefix.to_string();
+        self
+    }
+
+    /// Clean one chunk: collapse whitespace, reject empty, truncate on a
+    /// char boundary, then add the model prefix.
+    pub fn prepare(&self, chunk: &str) -> anyhow::Result<String> {
+        let cleaned = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            anyhow::bail!("chunk is empty");
+        }
+        let cut = match cleaned.char_indices().nth(self.max_chars) {
+            Some((i, _)) => cleaned[..i].trim_end(),
+            None => cleaned.as_str(),
+        };
+        Ok(format!("{}{}", self.prefix, cut))
+    }
+
+    /// Step 0: chunks -> normalized vectors, same order as the input.
+    /// Errors on an empty chunk so vector i always maps to chunk i.
+    pub fn encode(&self, enc: &mut Encoder, chunks: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let prepared = chunks
+            .iter()
+            .map(|c| self.prepare(c))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        enc.embed_docs(&prepared)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
-
-    // Loading the model is slow, so load it once and share it across tests.
-    fn shared() -> &'static Mutex<Encoder> {
-        static ENC: OnceLock<Mutex<Encoder>> = OnceLock::new();
-        ENC.get_or_init(|| Mutex::new(Encoder::new().expect("model load failed")))
-    }
-
-    fn dot(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b).map(|(x, y)| x * y).sum()
-    }
+    use crate::encoder::model::test_support::{dot, shared};
 
     fn s(x: &str) -> String {
         x.to_string()
     }
 
+    // ---- prepare(): no model needed, fast ----
+
     #[test]
-    fn query_has_expected_dim() {
-        let v = shared().lock().unwrap().embed_query("hello world").unwrap();
-        assert_eq!(v.len(), 384);
+    fn trims_and_collapses_whitespace() {
+        let de = DocEncoder::new();
+        assert_eq!(
+            de.prepare("  Rust \n is\t fast.  ").unwrap(),
+            "Rust is fast."
+        );
     }
 
     #[test]
-    fn output_is_unit_length() {
-        let v = shared().lock().unwrap().embed_query("hello world").unwrap();
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-4, "norm = {norm}");
+    fn empty_chunk_errors() {
+        let de = DocEncoder::new();
+        assert!(de.prepare("").is_err());
     }
 
     #[test]
-    fn batch_returns_one_vector_per_chunk() {
-        let chunks = vec![s("alpha"), s("beta"), s("gamma")];
-        let vecs = shared().lock().unwrap().embed_docs(&chunks).unwrap();
-        assert_eq!(vecs.len(), 3);
-        assert!(vecs.iter().all(|v| v.len() == 384));
+    fn whitespace_only_chunk_errors() {
+        let de = DocEncoder::new();
+        assert!(de.prepare(" \n\t ").is_err());
     }
 
     #[test]
-    fn empty_batch_returns_empty() {
-        let vecs = shared().lock().unwrap().embed_docs(&[]).unwrap();
+    fn truncates_to_max_chars() {
+        let de = DocEncoder::new().with_max_chars(10);
+        let out = de.prepare(&"a".repeat(50)).unwrap();
+        assert_eq!(out.chars().count(), 10);
+    }
+
+    #[test]
+    fn truncation_is_char_boundary_safe() {
+        let de = DocEncoder::new().with_max_chars(3);
+        assert_eq!(de.prepare("日本語のテキスト").unwrap(), "日本語");
+    }
+
+    #[test]
+    fn truncation_does_not_leave_trailing_space() {
+        let de = DocEncoder::new().with_max_chars(6);
+        assert_eq!(de.prepare("hello world").unwrap(), "hello");
+    }
+
+    #[test]
+    fn prefix_is_prepended_and_not_counted_in_limit() {
+        let de = DocEncoder::new().with_max_chars(5).with_prefix("passage: ");
+        assert_eq!(de.prepare("abcdefghij").unwrap(), "passage: abcde");
+    }
+
+    // ---- encode(): needs the model ----
+
+    #[test]
+    fn encode_returns_one_unit_vector_per_chunk() {
+        let de = DocEncoder::new();
+        let vecs = de
+            .encode(&mut shared().lock().unwrap(), &[s("alpha"), s("beta")])
+            .unwrap();
+        assert_eq!(vecs.len(), 2);
+        for v in &vecs {
+            assert_eq!(v.len(), 384);
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "norm = {norm}");
+        }
+    }
+
+    #[test]
+    fn encode_empty_batch_returns_empty() {
+        let de = DocEncoder::new();
+        let vecs = de.encode(&mut shared().lock().unwrap(), &[]).unwrap();
         assert!(vecs.is_empty());
     }
 
     #[test]
-    fn deterministic() {
-        let mut enc = shared().lock().unwrap();
-        let a = enc.embed_query("same text").unwrap();
-        let b = enc.embed_query("same text").unwrap();
-        assert!(dot(&a, &b) > 0.9999);
+    fn encode_errors_if_any_chunk_is_empty() {
+        let de = DocEncoder::new();
+        let res = de.encode(&mut shared().lock().unwrap(), &[s("ok"), s("   ")]);
+        assert!(res.is_err());
     }
 
     #[test]
-    fn same_text_matches_across_doc_and_query_paths() {
+    fn encode_preserves_order() {
+        let de = DocEncoder::new();
         let mut enc = shared().lock().unwrap();
-        let d = enc
-            .embed_docs(&[s("rust is a systems language")])
-            .unwrap()
-            .remove(0);
-        let q = enc.embed_query("rust is a systems language").unwrap();
-        assert!(
-            dot(&d, &q) > 0.999,
-            "doc and query live in different spaces"
-        );
-    }
-
-    #[test]
-    fn related_text_scores_higher_than_unrelated() {
-        let mut enc = shared().lock().unwrap();
-        let docs = enc
-            .embed_docs(&[
-                s("Paris is the capital of France."),
-                s("Bananas are rich in potassium."),
-            ])
+        let batch = de
+            .encode(&mut enc, &[s("first text"), s("second text")])
             .unwrap();
-        let q = enc.embed_query("What is the capital of France?").unwrap();
-        let related = dot(&q, &docs[0]);
-        let unrelated = dot(&q, &docs[1]);
-        assert!(
-            related > unrelated,
-            "related={related}, unrelated={unrelated}"
-        );
-    }
-
-    #[test]
-    fn batch_order_is_preserved() {
-        let mut enc = shared().lock().unwrap();
-        let batch = enc
-            .embed_docs(&[s("first text"), s("second text")])
-            .unwrap();
-        let solo = enc.embed_docs(&[s("second text")]).unwrap();
+        let solo = de.encode(&mut enc, &[s("second text")]).unwrap();
         assert!(dot(&batch[1], &solo[0]) > 0.999);
+    }
+
+    #[test]
+    fn messy_whitespace_gives_same_vector_as_clean() {
+        let de = DocEncoder::new();
+        let mut enc = shared().lock().unwrap();
+        let clean = de.encode(&mut enc, &[s("rust is fast")]).unwrap();
+        let messy = de.encode(&mut enc, &[s("  rust   is \n fast ")]).unwrap();
+        assert!(dot(&clean[0], &messy[0]) > 0.9999);
     }
 }
