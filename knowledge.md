@@ -1,18 +1,85 @@
-# Retrieval-Augmented Generation
-Retrieval-Augmented Generation (RAG) combines a retrieval component with a generator. A query is encoded into a dense vector, relevant documents are retrieved from an index, and the retrieved passages are supplied to a language model so its answer is grounded in external knowledge. This project follows the pipeline from the paper "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" (Lewis et al., 2021), with a simplified generation step.
+# Nautix Test Knowledge Base
 
----
-# Rust Ownership
-Rust manages memory through ownership rules checked at compile time. Every value has a single owner, ownership can be moved between variables, and values are dropped when their owner goes out of scope. Borrowing lets code reference a value without taking ownership; shared references are immutable and there can be only one mutable reference at a time.
+# Aster Distributed Job Processing System
 
----
-# Embeddings and Cosine Similarity
-An embedding maps text to a dense vector such that semantically similar texts have vectors pointing in similar directions. When vectors are normalized to unit length, the dot product equals cosine similarity, so retrieving the most similar documents reduces to exact maximum inner product search.
+Aster is a distributed job-processing platform designed to execute background tasks across multiple worker machines. It consists of an API gateway, a job scheduler, a Redis-based message queue, worker processes, and a PostgreSQL database.
 
----
-# Top-k Retrieval with a Min-Heap
-A min-heap of size k keeps the best k scores in O(N log k) time and O(k) memory. For each candidate score, compare it with the heap's smallest element and replace that element when the candidate is better. Because ranking is all that generation needs, no softmax normalization over retrieval scores is required.
+The API gateway accepts job submissions and assigns each job a unique UUID. The scheduler determines when a job should execute and publishes eligible jobs to the Redis queue. Workers consume jobs, execute their assigned tasks, and report execution results to the API gateway. PostgreSQL stores job metadata and execution history.
 
----
-# Nautix
-Nautix is a Rust implementation of a local RAG pipeline. Documents in knowledge.md are split into chunks, each chunk is embedded with fastembed, queries are encoded with the same model, the top 4 chunks are retrieved with a min-heap, and a prompt containing the retrieved context is sent to an LLM through the rig crate. DeepSeek is the default provider, with Anthropic and OpenAI selectable.
+Aster uses Rust for its API gateway and worker services. Redis handles temporary job distribution, while PostgreSQL provides durable storage.
+
+***
+
+# Aster Job Lifecycle
+
+Every job in Aster follows a defined lifecycle consisting of five states: Pending, Queued, Running, Completed, and Failed.
+
+Pending means the API has accepted the job but the scheduler has not yet published it to the queue. Queued means the job is waiting for an available worker. Running means a worker has claimed the job and started execution. Completed indicates successful execution. Failed indicates that execution terminated unsuccessfully.
+
+A job can transition from Pending to Queued, Queued to Running, and Running to either Completed or Failed. Failed jobs can be retried if their retry count is below the configured maximum.
+
+The default maximum retry count is three. After exhausting all retries, a job is marked permanently failed and moved to the dead-letter queue.
+
+***
+
+# Aster Queue Architecture
+
+Aster uses Redis Streams instead of a traditional Redis List for job distribution. Redis Streams provide persistent message entries and consumer group functionality.
+
+The worker fleet operates as a Redis consumer group named aster-workers. Each worker has a unique consumer identifier. When a worker reads a job, it becomes responsible for processing that entry.
+
+If a worker crashes before acknowledging a completed job, the entry remains in the pending entries list. Another worker can claim abandoned entries after a timeout of 60 seconds.
+
+This recovery mechanism prevents jobs from remaining permanently assigned to unavailable workers. Redis Streams also allow Aster to inspect pending entries and monitor consumer activity.
+
+***
+
+# Aster Database Architecture
+
+Aster uses PostgreSQL as its primary persistent database. The jobs table stores the job UUID, task type, serialized payload, current status, retry count, creation timestamp, and completion timestamp.
+
+The job\_events table stores execution history. Each event contains a job UUID, event type, worker identifier, and event timestamp.
+
+The jobs table has an index on the status and created\_at columns to accelerate queries that retrieve pending and recently submitted jobs.
+
+The job\_events table uses the job UUID as a foreign key referencing the jobs table. This relationship allows the system to retrieve the complete execution history of a specific job.
+
+Redis is not treated as the source of truth for completed job records. PostgreSQL remains the authoritative storage layer.
+
+***
+
+# Aster Worker Execution Model
+
+Aster workers are implemented using Rust and Tokio. Each worker process runs an asynchronous event loop that continuously polls Redis Streams for available jobs.
+
+A worker supports a maximum of 32 concurrent job executions. When all execution slots are occupied, the worker stops requesting additional jobs until an execution slot becomes available.
+
+Each job execution has a default timeout of 120 seconds. If execution exceeds this timeout, the worker cancels the task and reports a timeout failure.
+
+Workers use structured logging with a correlation ID matching the job UUID. This allows operators to trace a job across API requests, queue operations, and worker execution.
+
+***
+
+# Aster Reliability and Failure Recovery
+
+Aster uses at-least-once delivery semantics. A job may be delivered more than once if a worker completes execution but crashes before acknowledging the Redis entry.
+
+To prevent duplicate side effects, tasks that perform external operations must use an idempotency key derived from the job UUID.
+
+The scheduler periodically checks for jobs that have remained in the Queued state for more than five minutes. If such a job has no corresponding active Redis entry, the scheduler republishes it.
+
+The dead-letter queue stores jobs that have exhausted their retry attempts. Operators can inspect failed jobs and manually trigger a replay after correcting the underlying problem.
+
+***
+
+# Aster Performance Configuration
+
+The default Aster deployment consists of two API gateway instances, one scheduler instance, and four worker instances.
+
+Each worker supports 32 concurrent executions, giving the deployment a theoretical maximum of 128 concurrent job executions.
+
+The Redis instance is configured with a maximum memory allocation of 2 GB. PostgreSQL uses a connection pool with a maximum of 20 connections per API gateway instance.
+
+The scheduler checks for eligible pending jobs every two seconds. Worker polling uses a blocking Redis Streams read with a maximum blocking duration of five seconds.
+
+These values represent the default deployment configuration and can be modified through environment variables.
